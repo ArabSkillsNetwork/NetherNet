@@ -52,7 +52,7 @@ typedef double max_align_t;
 #error "This extension needs a CNetherNet that has lan discovery and signaling."
 #endif
 
-#define PHP_NETHERNET_VERSION "0.1.0"
+#define PHP_NETHERNET_VERSION "0.2.0"
 
 typedef struct
 {
