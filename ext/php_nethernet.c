@@ -30,9 +30,14 @@ typedef double max_align_t;
 #include <php.h>
 #include <ext/standard/info.h>
 #include <ext/json/php_json.h>
+#include <zend_attributes.h>
 #include <zend_exceptions.h>
 #include <zend_smart_str.h>
 #include <ext/spl/spl_exceptions.h>
+
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 #ifdef NN_PHP_BUILD_ID
 #ifdef ZEND_MODULE_BUILD_ID
@@ -42,6 +47,10 @@ typedef double max_align_t;
 #endif
 
 #include <nethernet/nn_peer.h>
+
+#ifndef NN_LAN_DEFAULT_PORT
+#error "This extension needs a CNetherNet that has lan discovery and signaling."
+#endif
 
 #define PHP_NETHERNET_VERSION "0.1.0"
 
@@ -125,30 +134,56 @@ static void nethernet_server_free(zend_object *obj)
 static const char *result_str(NetherNetResult r)
 {
 	switch (r) {
-		case NN_SUCCESS: return "success";
-		case NN_NN_INVALID: return "invalid instance";
-		case NN_TISS_FAILED: return "unable to fetch the minecraft signing keys (trusted issuer)";
-		case NN_ALREADY_INITIALIZED: return "already initialized";
-		case NN_HTTP_THREAD_CREATION_FAIL: return "unable to create the http thread";
-		case NN_HTTP_THREAD_DETACH_FAIL: return "unable to detach the http thread";
-		case NN_NOT_INITIALIZED: return "not initialized";
-		case NN_OPERATOR_KEY_FAIL: return "unable to load or create the operator key";
-		case NN_LISTEN_FAIL: return "unable to listen on the signaling url";
-		case NN_INVALID_ARGS: return "invalid arguments";
-		case NN_CONNECTION_NOT_FOUND: return "connection not found";
-		case NN_CONNECTION_NOT_READY: return "connection not ready";
-		case NN_MESSAGE_TOO_LARGE: return "message too large";
-		case NN_SEND_FAIL: return "send failed";
-		case NN_HTTP_FAIL: return "signaling request failed";
-		case NN_CLIENT_KEY_FAIL: return "invalid client key (P-384 PEM matching the token's cpk)";
-		case NN_SERVER_REJECTED: return "the server refused the offer";
-		case NN_SERVER_IDENTITY_INVALID: return "the server identity is missing or invalid";
-		case NN_SERVER_IDENTITY_MISMATCH: return "the server key does not match the expected fingerprint";
-		case NN_WEBRTC_FAIL: return "webrtc connection failed";
-		case NN_TIMEOUT: return "timed out";
-		case NN_TLS_FAIL: return "unable to read the tls certificate or key";
-		case NN_CA_STORE_FAIL: return "no trusted CA certificates found for https (set SSL_CERT_FILE to a PEM bundle)";
-		default: return "unknown error";
+		case NN_SUCCESS:
+			return "success";
+		case NN_NN_INVALID:
+			return "invalid instance";
+		case NN_TISS_FAILED:
+			return "unable to fetch the minecraft signing keys (trusted issuer)";
+		case NN_ALREADY_INITIALIZED:
+			return "already initialized";
+		case NN_HTTP_THREAD_CREATION_FAIL:
+			return "unable to create the http thread";
+		case NN_HTTP_THREAD_DETACH_FAIL:
+			return "unable to detach the http thread";
+		case NN_NOT_INITIALIZED:
+			return "not initialized";
+		case NN_OPERATOR_KEY_FAIL:
+			return "unable to load or create the operator key";
+		case NN_LISTEN_FAIL:
+			return "unable to listen on the signaling url";
+		case NN_INVALID_ARGS:
+			return "invalid arguments (check the signaling url and the network options)";
+		case NN_CONNECTION_NOT_FOUND:
+			return "connection not found";
+		case NN_CONNECTION_NOT_READY:
+			return "connection not ready";
+		case NN_MESSAGE_TOO_LARGE:
+			return "message too large";
+		case NN_SEND_FAIL:
+			return "send failed";
+		case NN_HTTP_FAIL:
+			return "signaling request failed";
+		case NN_CLIENT_KEY_FAIL:
+			return "invalid client key (P-384 PEM matching the token's cpk)";
+		case NN_SERVER_REJECTED:
+			return "the server refused the offer";
+		case NN_SERVER_IDENTITY_INVALID:
+			return "the server identity is missing or invalid";
+		case NN_SERVER_IDENTITY_MISMATCH:
+			return "the server key does not match the expected fingerprint";
+		case NN_WEBRTC_FAIL:
+			return "webrtc connection failed";
+		case NN_TIMEOUT:
+			return "timed out";
+		case NN_TLS_FAIL:
+			return "unable to read the tls certificate or key";
+		case NN_CA_STORE_FAIL:
+			return "no trusted CA certificates found for https (set SSL_CERT_FILE to a PEM bundle)";
+		case NN_SIGNALING_FAIL:
+			return "the signaling service is not reachable, refused the token or closed the connection";
+		default:
+			return "unknown error";
 	}
 }
 
@@ -169,7 +204,7 @@ static char *option_string(HashTable *options, const char *key)
 	return estrdup(Z_STRVAL_P(v));
 }
 
-static bool option_int(HashTable *options, const char *key, int *out)
+static bool option_int(HashTable *options, const char *key, int min, int *out)
 {
 	zval *v = zend_hash_str_find(options, key, strlen(key));
 	if (!v || Z_TYPE_P(v) == IS_NULL) {
@@ -179,8 +214,8 @@ static bool option_int(HashTable *options, const char *key, int *out)
 		zend_throw_exception_ex(nethernet_exception_ce, 0, "Option \"%s\" must be an int", key);
 		return false;
 	}
-	if (Z_LVAL_P(v) < 0 || Z_LVAL_P(v) > 1000000) {
-		zend_throw_exception_ex(nethernet_exception_ce, 0, "Option \"%s\" must be between 0 and 1000000", key);
+	if (Z_LVAL_P(v) < min || Z_LVAL_P(v) > 1000000) {
+		zend_throw_exception_ex(nethernet_exception_ce, 0, "Option \"%s\" must be between %d and 1000000", key, min);
 		return false;
 	}
 	*out = (int)Z_LVAL_P(v);
@@ -267,11 +302,12 @@ PHP_METHOD(NetherNet_Server, __construct)
 			return;
 		}
 	}
-	if (!option_int(options, "max_pending", &intern->nn.max_pending) ||
-		!option_int(options, "max_pending_per_ip", &intern->nn.max_pending_per_ip) ||
-		!option_int(options, "max_connections_per_ip", &intern->nn.max_connections_per_ip) ||
-		!option_int(options, "ice_port", &intern->nn.ice_port) ||
-		!option_int(options, "mtu", &intern->nn.mtu)
+	if (!option_int(options, "max_pending", 0, &intern->nn.max_pending) ||
+		!option_int(options, "max_pending_per_ip", 0, &intern->nn.max_pending_per_ip) ||
+		!option_int(options, "max_connections_per_ip", 0, &intern->nn.max_connections_per_ip) ||
+		!option_int(options, "ice_port", 0, &intern->nn.ice_port) ||
+		!option_int(options, "mtu", 0, &intern->nn.mtu) ||
+		!option_int(options, "max_messages_per_sec", -1, &intern->nn.max_messages_per_sec)
 	) {
 		RETURN_THROWS();
 	}
@@ -567,6 +603,103 @@ PHP_METHOD(NetherNet_Server, setCapacity)
 	nn_acl_set_capacity(&intern->nn, (int)players, (int)max_players);
 }
 
+PHP_METHOD(NetherNet_Server, startLan)
+{
+	zend_long port = 0;
+
+	ZEND_PARSE_PARAMETERS_START(0, 1)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(port)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (port < 0 || port > UINT16_MAX) {
+		zend_argument_value_error(1, "must be between 0 and 65535");
+		RETURN_THROWS();
+	}
+	php_nethernet_server *intern = started_server(ZEND_THIS);
+	if (!intern) {
+		RETURN_THROWS();
+	}
+	NetherNetResult r = nn_lan_start(&intern->nn, (uint16_t)port);
+	if (r != NN_SUCCESS) {
+		if (r == NN_LISTEN_FAIL) {
+			zend_throw_exception_ex(nethernet_exception_ce, r, "Unable to start the lan discovery: udp port %d is in use (only one server or game per machine can have it)", port ? (int)port : NN_LAN_DEFAULT_PORT);
+		} else {
+			zend_throw_exception_ex(nethernet_exception_ce, r, "Unable to start the lan discovery: %s", result_str(r));
+		}
+		RETURN_THROWS();
+	}
+}
+
+PHP_METHOD(NetherNet_Server, stopLan)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	php_nethernet_server *intern = Z_NETHERNET_SERVER_P(ZEND_THIS);
+	if (intern->started) {
+		nn_lan_stop(&intern->nn);
+	}
+}
+
+PHP_METHOD(NetherNet_Server, startSignaling)
+{
+	char *url, *token, *network_id;
+	size_t url_len, token_len, network_id_len;
+	zend_long type = NN_SIGNALING_JSON_RPC, ping_interval_ms = 0;
+
+	ZEND_PARSE_PARAMETERS_START(3, 5)
+		Z_PARAM_PATH(url, url_len)
+		Z_PARAM_PATH(token, token_len)
+		Z_PARAM_PATH(network_id, network_id_len)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(type)
+		Z_PARAM_LONG(ping_interval_ms)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (type != NN_SIGNALING_WEBSOCKET && type != NN_SIGNALING_JSON_RPC) {
+		zend_argument_value_error(4, "must be Server::SIGNALING_WEBSOCKET or Server::SIGNALING_JSON_RPC");
+		RETURN_THROWS();
+	}
+	if (ping_interval_ms < 0 || ping_interval_ms > INT_MAX) {
+		zend_argument_value_error(5, "must be between 0 and %d", INT_MAX);
+		RETURN_THROWS();
+	}
+	php_nethernet_server *intern = started_server(ZEND_THIS);
+	if (!intern) {
+		RETURN_THROWS();
+	}
+	NetherNetSignalingConfig config = {
+		.type = (NetherNetSignalingType)type,
+		.url = url,
+		.token = token,
+		.network_id = network_id,
+		.ping_interval_ms = (int)ping_interval_ms
+	};
+	NetherNetResult r = nn_signaling_start(&intern->nn, &config);
+	if (r != NN_SUCCESS) {
+		zend_throw_exception_ex(nethernet_exception_ce, r, "Unable to start the xbox signaling: %s", result_str(r));
+		RETURN_THROWS();
+	}
+}
+
+PHP_METHOD(NetherNet_Server, stopSignaling)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	php_nethernet_server *intern = Z_NETHERNET_SERVER_P(ZEND_THIS);
+	if (intern->started) {
+		nn_signaling_stop(&intern->nn);
+	}
+}
+
+PHP_METHOD(NetherNet_Server, getSignalingStatus)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	php_nethernet_server *intern = Z_NETHERNET_SERVER_P(ZEND_THIS);
+	RETURN_LONG(intern->started ? nn_signaling_status(&intern->nn) : NN_SIGNALING_OFF);
+}
+
 static bool client_ensure_init(php_nethernet_server *intern)
 {
 	if (intern->initialized) {
@@ -611,25 +744,13 @@ PHP_METHOD(NetherNet_Client, query)
 	RETURN_COPY_VALUE(&decoded);
 }
 
-PHP_METHOD(NetherNet_Client, connect)
+static void client_connect(INTERNAL_FUNCTION_PARAMETERS, NetherNetClientConfig cfg, HashTable *options)
 {
-	char *url;
-	size_t url_len;
-	HashTable *options = NULL;
-
-	ZEND_PARSE_PARAMETERS_START(1, 2)
-		Z_PARAM_PATH(url, url_len)
-		Z_PARAM_OPTIONAL
-		Z_PARAM_ARRAY_HT(options)
-	ZEND_PARSE_PARAMETERS_END();
-
 	php_nethernet_server *intern = Z_NETHERNET_SERVER_P(ZEND_THIS);
 	if (!client_ensure_init(intern)) {
 		RETURN_THROWS();
 	}
 
-	NetherNetClientConfig cfg = {};
-	cfg.server_url = url;
 	char *token = NULL, *key_pem = NULL, *network_id = NULL, *idp_domain = NULL, *expected = NULL;
 	if (options) {
 		token = option_string(options, "token");
@@ -684,6 +805,50 @@ PHP_METHOD(NetherNet_Client, connect)
 	add_assoc_string(return_value, "fingerprint", fingerprint);
 }
 
+PHP_METHOD(NetherNet_Client, connect)
+{
+	char *url;
+	size_t url_len;
+	HashTable *options = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_PATH(url, url_len)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_ARRAY_HT(options)
+	ZEND_PARSE_PARAMETERS_END();
+
+	NetherNetClientConfig cfg = {};
+	cfg.server_url = url;
+	client_connect(INTERNAL_FUNCTION_PARAM_PASSTHRU, cfg, options);
+}
+
+PHP_METHOD(NetherNet_Client, connectSignaling)
+{
+	char *url, *token, *server_network_id;
+	size_t url_len, token_len, server_network_id_len;
+	zend_long type = NN_SIGNALING_JSON_RPC;
+	HashTable *options = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(3, 5)
+		Z_PARAM_PATH(url, url_len)
+		Z_PARAM_PATH(token, token_len)
+		Z_PARAM_PATH(server_network_id, server_network_id_len)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(type)
+		Z_PARAM_ARRAY_HT(options)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (type != NN_SIGNALING_WEBSOCKET && type != NN_SIGNALING_JSON_RPC) {
+		zend_argument_value_error(4, "must be Server::SIGNALING_WEBSOCKET or Server::SIGNALING_JSON_RPC");
+		RETURN_THROWS();
+	}
+	NetherNetSignalingConfig signaling = { .type = (NetherNetSignalingType)type, .url = url, .token = token };
+	NetherNetClientConfig cfg = {};
+	cfg.signaling = &signaling;
+	cfg.server_network_id = server_network_id;
+	client_connect(INTERNAL_FUNCTION_PARAM_PASSTHRU, cfg, options);
+}
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_server_construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
@@ -735,6 +900,21 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_server_capacity, 0, 2, IS_VOID, 
 	ZEND_ARG_TYPE_INFO(0, maxPlayers, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_server_start_lan, 0, 0, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, port, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_server_start_signaling, 0, 3, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, url, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, token, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, networkId, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, type, IS_LONG, 0, "NetherNet\\Server::SIGNALING_JSON_RPC")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, pingIntervalMs, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_server_signaling_status, 0, 0, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_client_query, 0, 1, IS_ARRAY, 1)
 	ZEND_ARG_TYPE_INFO(0, url, IS_STRING, 0)
 ZEND_END_ARG_INFO()
@@ -744,9 +924,18 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_client_connect, 0, 1, IS_ARRAY, 
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_client_connect_signaling, 0, 3, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, url, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, token, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, serverNetworkId, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, type, IS_LONG, 0, "NetherNet\\Server::SIGNALING_JSON_RPC")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 static const zend_function_entry nethernet_client_methods[] = {
 	PHP_ME(NetherNet_Client, query, arginfo_client_query, ZEND_ACC_PUBLIC)
 	PHP_ME(NetherNet_Client, connect, arginfo_client_connect, ZEND_ACC_PUBLIC)
+	PHP_ME(NetherNet_Client, connectSignaling, arginfo_client_connect_signaling, ZEND_ACC_PUBLIC)
 	PHP_MALIAS(NetherNet_Server, update, update, arginfo_server_void, ZEND_ACC_PUBLIC)
 	PHP_MALIAS(NetherNet_Server, pollEvent, pollEvent, arginfo_server_poll_event, ZEND_ACC_PUBLIC)
 	PHP_MALIAS(NetherNet_Server, send, send, arginfo_server_send, ZEND_ACC_PUBLIC)
@@ -771,6 +960,11 @@ static const zend_function_entry nethernet_server_methods[] = {
 	PHP_ME(NetherNet_Server, setWhitelistEnabled, arginfo_server_whitelist_enabled, ZEND_ACC_PUBLIC)
 	PHP_ME(NetherNet_Server, setRejectPolicy, arginfo_server_reject_policy, ZEND_ACC_PUBLIC)
 	PHP_ME(NetherNet_Server, setCapacity, arginfo_server_capacity, ZEND_ACC_PUBLIC)
+	PHP_ME(NetherNet_Server, startLan, arginfo_server_start_lan, ZEND_ACC_PUBLIC)
+	PHP_ME(NetherNet_Server, stopLan, arginfo_server_void, ZEND_ACC_PUBLIC)
+	PHP_ME(NetherNet_Server, startSignaling, arginfo_server_start_signaling, ZEND_ACC_PUBLIC)
+	PHP_ME(NetherNet_Server, stopSignaling, arginfo_server_void, ZEND_ACC_PUBLIC)
+	PHP_ME(NetherNet_Server, getSignalingStatus, arginfo_server_signaling_status, ZEND_ACC_PUBLIC)
 	PHP_FE_END
 };
 
@@ -779,9 +973,24 @@ static void declare_long_constant(zend_class_entry *ce, const char *name, zend_l
 	zend_declare_class_constant_long(ce, name, strlen(name), value);
 }
 
+#ifdef __APPLE__
+// what -z nodelete does on Linux: libdatachannel's threads can still run when php unloads its extensions
+static void keep_loaded(void)
+{
+	Dl_info info;
+	if (dladdr((void *)&nethernet_server_methods, &info) && info.dli_fname) {
+		dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+	}
+}
+#endif
+
 PHP_MINIT_FUNCTION(nethernet)
 {
 	zend_class_entry ce;
+
+#ifdef __APPLE__
+	keep_loaded();
+#endif
 
 	INIT_NS_CLASS_ENTRY(ce, "NetherNet", "NetherNetException", NULL);
 	nethernet_exception_ce = zend_register_internal_class_ex(&ce, spl_ce_RuntimeException);
@@ -790,6 +999,8 @@ PHP_MINIT_FUNCTION(nethernet)
 	nethernet_server_ce = zend_register_internal_class(&ce);
 	nethernet_server_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	nethernet_server_ce->create_object = nethernet_server_create;
+	zend_function *start_signaling = zend_hash_str_find_ptr(&nethernet_server_ce->function_table, "startsignaling", sizeof("startsignaling") - 1);
+	zend_add_parameter_attribute(start_signaling, 1, ZSTR_KNOWN(ZEND_STR_SENSITIVEPARAMETER), 0);
 
 	memcpy(&nethernet_server_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
 	nethernet_server_handlers.offset = XtOffsetOf(php_nethernet_server, std);
@@ -803,6 +1014,14 @@ PHP_MINIT_FUNCTION(nethernet)
 
 	declare_long_constant(nethernet_server_ce, "CHANNEL_RELIABLE", NN_CHANNEL_RELIABLE);
 	declare_long_constant(nethernet_server_ce, "CHANNEL_UNRELIABLE", NN_CHANNEL_UNRELIABLE);
+
+	declare_long_constant(nethernet_server_ce, "SIGNALING_WEBSOCKET", NN_SIGNALING_WEBSOCKET);
+	declare_long_constant(nethernet_server_ce, "SIGNALING_JSON_RPC", NN_SIGNALING_JSON_RPC);
+	declare_long_constant(nethernet_server_ce, "SIGNALING_OFF", NN_SIGNALING_OFF);
+	declare_long_constant(nethernet_server_ce, "SIGNALING_CONNECTING", NN_SIGNALING_CONNECTING);
+	declare_long_constant(nethernet_server_ce, "SIGNALING_CONNECTED", NN_SIGNALING_CONNECTED);
+	declare_long_constant(nethernet_server_ce, "SIGNALING_UNAUTHORIZED", NN_SIGNALING_UNAUTHORIZED);
+	declare_long_constant(nethernet_server_ce, "SIGNALING_DISCONNECTED", NN_SIGNALING_DISCONNECTED);
 
 	declare_long_constant(nethernet_server_ce, "EVENT_CONNECTED", NN_EVENT_CONNECTED);
 	declare_long_constant(nethernet_server_ce, "EVENT_DATA", NN_EVENT_DATA);

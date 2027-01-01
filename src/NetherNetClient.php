@@ -101,6 +101,29 @@ class NetherNetClient
 		return $session;
 	}
 
+	/**
+	 * Joins a server that has no address, only an id at the signaling service (the experiences in the server tab).
+	 *
+	 * @param string $url the signaling URI of the service, such as wss://host
+	 * @param string $token the whole Authorization header ("MCToken ...")
+	 * @param string $server_network_id netherNetId of the server
+	 * @throws NetherNetException
+	 */
+	public function connectSignaling(string $url, #[\SensitiveParameter] string $token, string $server_network_id, ?string $game_server_token = null, #[\SensitiveParameter] ?string $client_key_pem = null, int $timeout_ms = 15000, bool $allow_missing_identity = false, int $type = Server::SIGNALING_JSON_RPC): NetherNetSession
+	{
+		$result = $this->client->connectSignaling($url, $token, $server_network_id, $type, [
+			"token" => $game_server_token,
+			"key_pem" => $client_key_pem,
+			"timeout_ms" => $timeout_ms,
+			"allow_missing_identity" => $allow_missing_identity
+		]);
+		$id = $result["id"];
+		$session = new NetherNetSession($this, $id, "", "", "");
+		$this->sessions[$id] = $session;
+		$this->fingerprints[$id] = $result["fingerprint"];
+		return $session;
+	}
+
 	public function getServerFingerprint(NetherNetSession $session): string
 	{
 		return $this->fingerprints[$session->getId()] ?? "";

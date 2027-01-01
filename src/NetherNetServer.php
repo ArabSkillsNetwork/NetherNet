@@ -50,8 +50,9 @@ class NetherNetServer
 	private string $url;
 
 	/**
-	 * @param string $url signaling listener. "0.0.0.0:19132" picks the scheme itself: https when a certificate and key
-	 *				are given, http otherwise. "http://..." / "https://..." force one.
+	 * @param string $url up to 4 comma-separated signaling listeners. "0.0.0.0:19132" picks the scheme itself: https when
+	 *				a certificate and key are given, http otherwise. "http://..." / "https://..." force one. [::] takes IPv4
+	 *				and IPv6 on every system.
 	 * @param string $operator_key_path P-384 PEM, generated when missing. keep it stable (clients pin it)
 	 * @param string $operator_domain idp.domain sent in the answer identity
 	 * @param bool $operator_cpk_spki the server key as base64 SPKI (true, what real clients accept and remember)
@@ -60,8 +61,10 @@ class NetherNetServer
 	 * @param ?string $tls_key_path its PEM private key
 	 * @param int $ice_port UDP port all WebRTC traffic shares (0 = a random one per process). Set it to a port your
 	 *						firewall / DDoS protection lets through (with a NetherNet profile where the host has one)
-	 * @param array{mtu?: int, advertise_addresses?: string|list<string>, trusted_proxies?: string|list<string>, real_ip_header?: string} $network_options
+	 * @param array{mtu?: int, max_messages_per_sec?: int, advertise_addresses?: string|list<string>, trusted_proxies?: string|list<string>, real_ip_header?: string} $network_options
 	 *				mtu: WebRTC packet size, 0 = default (lower it to 1000/900 for players on VPN, PPPoE or mobile data).
+	 *				max_messages_per_sec: how many messages one player may send per second with a burst of 4 seconds; more disconnects
+	 *				them, 0 = default (1000), -1 = no limit.
 	 *				advertise_addresses: public IPs offered next to the local ones, same port (NAT, Docker, cloud VMs; needs a
 	 *				1:1 UDP port forward of ice_port). trusted_proxies: reverse proxies in front of signaling, whose requests
 	 *				carry the player's IP in real_ip_header ("X-Forwarded-For" by default) and are refused without it.
@@ -116,6 +119,14 @@ class NetherNetServer
 						$out["mtu"] = $value;
 					}
 					break;
+				case "max_messages_per_sec":
+					if (!is_int($value)) {
+						throw new InvalidArgumentException("max_messages_per_sec must be an int");
+					}
+					if ($value !== 0) {
+						$out["max_messages_per_sec"] = $value;
+					}
+					break;
 				case "advertise_addresses":
 				case "trusted_proxies":
 				case "real_ip_header":
@@ -147,20 +158,37 @@ class NetherNetServer
 		if ($has_tls && ($tls_cert_path === null || $tls_key_path === null)) {
 			throw new InvalidArgumentException("https needs both a certificate and a key");
 		}
-		if (preg_match('#^([a-z]+)://#i', $url, $m) !== 1) {
-			return ($has_tls ? self::SCHEME_HTTPS : self::SCHEME_HTTP) . "://" . $url;
+		$items = array_values(array_filter(array_map("trim", explode(",", $url)), static fn(string $item): bool => $item !== ""));
+		if ($items === []) {
+			throw new InvalidArgumentException("a signaling url is required");
 		}
-		$scheme = strtolower($m[1]);
-		if ($scheme === self::SCHEME_HTTPS && !$has_tls) {
-			throw new InvalidArgumentException("https:// needs a certificate and a key (tls_cert_path / tls_key_path)");
+		$resolved = [];
+		$scheme = null;
+		$has_https = false;
+		foreach ($items as $item) {
+			if (preg_match('#^([a-z]+)://#i', $item, $m) === 1) {
+				$scheme = strtolower($m[1]);
+				if ($scheme !== self::SCHEME_HTTP && $scheme !== self::SCHEME_HTTPS) {
+					throw new InvalidArgumentException("unsupported signaling scheme: $scheme");
+				}
+			} elseif ($scheme === null) {
+				$scheme = $has_tls ? self::SCHEME_HTTPS : self::SCHEME_HTTP;
+				$item = "$scheme://$item";
+			} else {
+				$item = "$scheme://$item";
+			}
+			if ($scheme === self::SCHEME_HTTPS) {
+				$has_https = true;
+				if (!$has_tls) {
+					throw new InvalidArgumentException("https:// needs a certificate and a key (tls_cert_path / tls_key_path)");
+				}
+			}
+			$resolved[] = $item;
 		}
-		if ($scheme === self::SCHEME_HTTP && $has_tls) {
+		if ($has_tls && !$has_https) {
 			throw new InvalidArgumentException("a certificate was given but the url is http://, use https:// or no scheme");
 		}
-		if ($scheme !== self::SCHEME_HTTP && $scheme !== self::SCHEME_HTTPS) {
-			throw new InvalidArgumentException("unsupported signaling scheme: $scheme");
-		}
-		return $url;
+		return implode(",", $resolved);
 	}
 
 	public function getUrl(): string
@@ -170,7 +198,7 @@ class NetherNetServer
 
 	public function isHttps(): bool
 	{
-		return str_starts_with(strtolower($this->url), "https://");
+		return !str_contains(strtolower($this->url), "http://");
 	}
 
 	/**
@@ -215,6 +243,31 @@ class NetherNetServer
 	public function setCapacity(int $players, int $maxPlayers): void
 	{
 		$this->server->setCapacity($players, $maxPlayers);
+	}
+
+	public function startLan(int $port = 0): void
+	{
+		$this->server->startLan($port);
+	}
+
+	public function stopLan(): void
+	{
+		$this->server->stopLan();
+	}
+
+	public function startSignaling(string $url, #[\SensitiveParameter] string $token, string $networkId, int $type = Server::SIGNALING_JSON_RPC, int $pingIntervalMs = 0): void
+	{
+		$this->server->startSignaling($url, $token, $networkId, $type, $pingIntervalMs);
+	}
+
+	public function stopSignaling(): void
+	{
+		$this->server->stopSignaling();
+	}
+
+	public function getSignalingStatus(): int
+	{
+		return $this->server->getSignalingStatus();
 	}
 
 	public function getInformation(): ServerInformation

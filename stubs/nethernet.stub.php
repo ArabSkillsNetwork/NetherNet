@@ -36,6 +36,15 @@ final class Server
 	public const CHANNEL_RELIABLE = 0;
 	public const CHANNEL_UNRELIABLE = 1;
 
+	public const SIGNALING_WEBSOCKET = 0;
+	public const SIGNALING_JSON_RPC = 1;
+
+	public const SIGNALING_OFF = 0;
+	public const SIGNALING_CONNECTING = 1;
+	public const SIGNALING_CONNECTED = 2;
+	public const SIGNALING_UNAUTHORIZED = 3;
+	public const SIGNALING_DISCONNECTED = 4;
+
 	public const EVENT_CONNECTED = 1;
 	public const EVENT_DATA = 2;
 	public const EVENT_DISCONNECTED = 3;
@@ -59,6 +68,7 @@ final class Server
 	 *     max_connections_per_ip?: int,
 	 *     ice_port?: int,
 	 *     mtu?: int,
+	 *     max_messages_per_sec?: int,
 	 *     advertise_addresses?: string|null,
 	 *     trusted_proxies?: string|null,
 	 *     real_ip_header?: string|null
@@ -67,7 +77,7 @@ final class Server
 	public function __construct(array $options = []) {}
 
 	/**
-	 * @param string $url "http://host:port" or "https://host:port" (https needs tls_cert_path + tls_key_path)
+	 * @param string $url up to 4 comma-separated "http://host:port" or "https://host:port" addresses ([::] takes IPv4 and IPv6 on every system; https needs tls_cert_path + tls_key_path)
 	 * @param array<string, mixed> $information GET /v1/join body (name, protocol, version, level, players, maxPlayers, gameType)
 	 * @throws NetherNetException
 	 */
@@ -86,8 +96,10 @@ final class Server
 	/** @return int one of the SEND_* constants */
 	public function send(int $id, string $payload, int $channel = self::CHANNEL_RELIABLE): int {}
 
+	// What was sent before this still arrives while update() keeps being called.
 	public function disconnect(int $id): bool {}
 
+	// Can block for up to 3 seconds so players receive what was already sent.
 	public function close(): void {}
 
 	public function isRunning(): bool {}
@@ -106,6 +118,22 @@ final class Server
 	public function setRejectPolicy(bool $banned, bool $notWhitelisted, bool $whenFull): void {}
 
 	public function setCapacity(int $players, int $maxPlayers): void {}
+
+	// Shows the server as a LAN game in the local network. Uses UDP 7551 by default and throws if the port is taken.
+	public function startLan(int $port = 0): void {}
+
+	public function stopLan(): void {}
+
+	/**
+	 * Does not block; use getSignalingStatus() to see how it is going. On UNAUTHORIZED or DISCONNECTED, get a new token and call this again; players stay connected.
+	 * $url is the signaling URI, such as wss://host; $token is the whole Authorization header; $networkId is the id in the Xbox session.
+	 */
+	public function startSignaling(string $url, #[\SensitiveParameter] string $token, string $networkId, int $type = self::SIGNALING_JSON_RPC, int $pingIntervalMs = 0): void {}
+
+	public function stopSignaling(): void {}
+
+	/** @return int one of the SIGNALING_* status constants */
+	public function getSignalingStatus(): int {}
 }
 
 final class Client
@@ -130,6 +158,16 @@ final class Client
 	 */
 	public function connect(string $url, array $options = []): array {}
 
+	/**
+	 * Joins a server that has no address, only an id at the signaling service. Blocks like connect() and takes the same options.
+	 * $url is the signaling URI, such as wss://host; $token is the whole Authorization header; $serverNetworkId is the server's netherNetId.
+	 *
+	 * @param array<string, mixed> $options
+	 * @return array{id: int, fingerprint: string}
+	 * @throws NetherNetException
+	 */
+	public function connectSignaling(string $url, #[\SensitiveParameter] string $token, string $serverNetworkId, int $type = Server::SIGNALING_JSON_RPC, array $options = []): array {}
+
 	public function update(): void {}
 
 	/** @see Server::pollEvent() */
@@ -137,7 +175,9 @@ final class Client
 
 	public function send(int $id, string $payload, int $channel = Server::CHANNEL_RELIABLE): int {}
 
+	// What was sent before this still arrives while update() keeps being called.
 	public function disconnect(int $id): bool {}
 
+	// Can block for up to 3 seconds so players receive what was already sent.
 	public function close(): void {}
 }
